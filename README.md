@@ -52,7 +52,7 @@ git switch android
 ```
 
 Nessa branch estão o empacotamento Android, as dependências específicas e o
-procedimento de build. Não altere o projeto desktop na branch Android.
+procedimento de build. A branch `main` permanece para desktop/PC.
 
 ## Limitações e próximos testes
 

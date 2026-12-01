@@ -6,6 +6,15 @@ lib64/
 pyvenv.cfg
 .venv/
 venv/
+android-wheels/
+.venv-android/
+build/
+dist/
+aab_fix/
+*.aab
+*.apk
+*.apks
+*.log
 
 # Python
 __pycache__/
