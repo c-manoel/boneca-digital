@@ -27,6 +27,9 @@ setup(
             "android_abis": ["arm64-v8a"],
             "android_min_sdk_version": 21,
             "android_target_sdk_version": 36,
+            # O Panda3D usa math internamente em direct.directnotify. O
+            # detector automático do build_apps não o inclui neste runtime.
+            "include_modules": {"*": ["math"]},
             "plugins": [
                 "pandagles2",
                 "pandagles",

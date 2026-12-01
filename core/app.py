@@ -1,10 +1,9 @@
 """Protótipo local da Boneca Digital, construído inteiramente com Panda3D."""
-from math import radians, tan
 from pathlib import Path
 
 from direct.actor.Actor import Actor
 from direct.gui.DirectGui import DirectButton, DirectFrame, DirectLabel
-from direct.interval.IntervalGlobal import LerpScaleInterval, Sequence
+from direct.interval.IntervalGlobal import LerpHprInterval, LerpScaleInterval, Parallel, Sequence, Wait, Func
 from direct.showbase.ShowBase import ShowBase
 from direct.task import Task
 from panda3d.core import (
@@ -21,17 +20,43 @@ from panda3d.core import (
     Point3,
     TextNode,
     TransparencyAttrib,
+    Vec3,
     Vec4,
+    Filename,
+    VirtualFileSystem,
     loadPrcFileData,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-MODEL_PATH = ROOT / "assets" / "boneca_3d" / "grab3d-lowpoly-character.glb"
-UI_ASSETS = ROOT / "assets" / "ui"
-SOUND_PATH = ROOT / "assets" / "audio" / "soft_chime.wav"
-SCENE_ART = ROOT / "assets" / "fundo_e_sombra_boneca"
+# No build Android do Panda3D, o módulo pode chegar como ``core.app`` em vez
+# de um caminho de arquivo real. Nesse caso ``parents[1]`` lança IndexError.
+# Os assets do build são disponibilizados no VirtualFileSystem do Panda3D.
+try:
+    ROOT = Path(__file__).resolve().parents[1]
+    ANDROID_RUNTIME = False
+except (IndexError, OSError, RuntimeError):
+    # Embora o ZIP do APK mostre assets/assets/..., o AssetManager/VFS
+    # Android expõe o conteúdo interno a partir de assets/.
+    ROOT = Path(".")
+    ANDROID_RUNTIME = True
+
+ASSET_DIR = ROOT / "assets"
+MODEL_FILENAME = (
+    "grab3d-lowpoly-character-welcome.glb.bam"
+    if ANDROID_RUNTIME
+    else "grab3d-lowpoly-character-welcome.glb"
+)
+MODEL_PATH = ASSET_DIR / "boneca_3d" / MODEL_FILENAME
+UI_ASSETS = ASSET_DIR / "ui"
+SOUND_PATH = ASSET_DIR / "audio" / "soft_chime.wav"
+SCENE_ART = ASSET_DIR / "fundo_e_sombra_boneca"
 BACKGROUND_PATH = SCENE_ART / "fundo_tela_infantil_retrato_928x1648.png"
 SHADOW_PATH = SCENE_ART / "sombra_boneca_512x160.png"
+
+
+def _asset_exists(path):
+    """Testa um asset tanto no filesystem desktop quanto no VFS Android."""
+    path = str(path)
+    return Path(path).is_file() or VirtualFileSystem.getGlobalPtr().exists(Filename(path))
 
 # Cores escuras o bastante para texto branco; a seleção também usa um X,
 # para que a cor nunca seja a única maneira de perceber o estado.
@@ -77,6 +102,10 @@ class BonecaApp(ShowBase):
         self.reaction_badge = None
         self.calm_bubble = None
         self._active_intervals = {}
+        self._gesture_sequence = None
+        self._gesture_joints = {}
+        self._gesture_base_hpr = {}
+        self._gesture_generation = 0
 
         self.selected_mood = None
         self.selected_discomforts = set()
@@ -84,7 +113,7 @@ class BonecaApp(ShowBase):
         self.selected_intensity = None
         self.selected_regions = set()
 
-        if not MODEL_PATH.is_file():
+        if not _asset_exists(MODEL_PATH):
             raise FileNotFoundError(f"Modelo 3D não encontrado: {MODEL_PATH}")
         # Registra o importador GLB fornecido por panda3d-gltf.
         import gltf  # noqa: F401
@@ -95,8 +124,10 @@ class BonecaApp(ShowBase):
         self._add_lighting()
         self._setup_camera()
         self._setup_scene_art()
-        self._start_idle_animation()
+        # Os alvos são medidos na pose de repouso, antes da animação idle, para
+        # que os deslocamentos fiquem presos à parte certa do corpo.
         self._setup_body_picker()
+        self._start_idle_animation()
 
         # No Android o toque simples é encaminhado como mouse1 pelo Panda3D.
         self.accept("mouse1", self._on_body_touch)
@@ -137,11 +168,13 @@ class BonecaApp(ShowBase):
 
     def _setup_scene_art(self):
         """Coloca o fundo atrás da cena e a sombra sob os pés da boneca."""
-        if BACKGROUND_PATH.is_file():
+        if _asset_exists(BACKGROUND_PATH):
             distance = 8.0
-            fov = self.camLens.getFov()
-            half_width = distance * tan(radians(fov.x / 2))
-            half_height = distance * tan(radians(fov.y / 2))
+            # Não usar o módulo math aqui: o runtime Android usado pelo
+            # Panda3D pode não empacotar a extensão math automaticamente.
+            # Esta área cobre com folga o campo de visão retrato e paisagem.
+            half_width = 12.0
+            half_height = 20.0
             background = CardMaker("fundo-infantil")
             background.setFrame(-half_width, half_width, -half_height, half_height)
             self.background_art = self.camera.attachNewNode(background.generate())
@@ -152,7 +185,7 @@ class BonecaApp(ShowBase):
         else:
             self.background_art = None
 
-        if SHADOW_PATH.is_file():
+        if _asset_exists(SHADOW_PATH):
             shadow = CardMaker("sombra-boneca")
             shadow.setFrame(-0.82, 0.82, -0.26, 0.26)
             self.shadow_art = self.render.attachNewNode(shadow.generate())
@@ -194,9 +227,152 @@ class BonecaApp(ShowBase):
             self.show_screen(self.current_screen)
 
     def _start_idle_animation(self):
+        # Os nomes são normalizados para que o código não dependa de maiúsculas.
         self.animations = {name.lower(): name for name in self.character.getAnimNames()}
         self.idle_animation = self.animations.get("idle")
         self.wave_animation = self.animations.get("wave")
+        self.welcome_animation = self.animations.get("welcome")
+        self._character_animation_task = "finish-character-animation"
+        self._queued_animation = None
+        if self.idle_animation:
+            self.character.loop(self.idle_animation)
+
+    def _animation_duration(self, animation):
+        """Obtém a duração real do clipe no Actor, com fallback seguro."""
+        try:
+            return max(0.25, float(self.character.getDuration(animation)))
+        except Exception:
+            return 1.5
+
+    def _play_character_animation(self, key, loop=False, next_key=None, next_loop=False):
+        """Toca um clipe do GLB e controla sua próxima animação sem sobreposição."""
+        animation = self.animations.get(key.lower())
+        if not animation:
+            if self.idle_animation:
+                self.character.loop(self.idle_animation)
+            return False
+
+        self.taskMgr.remove(self._character_animation_task)
+        self._queued_animation = (next_key, next_loop)
+        if loop:
+            self._queued_animation = None
+            self.character.loop(animation)
+            return True
+
+        self.character.play(animation)
+        self.taskMgr.doMethodLater(
+            self._animation_duration(animation),
+            self._finish_character_animation,
+            self._character_animation_task,
+        )
+        return True
+
+    def _finish_character_animation(self, task):
+        queued = self._queued_animation
+        self._queued_animation = None
+        if queued and queued[0]:
+            self._play_character_animation(queued[0], loop=queued[1])
+        elif self.idle_animation:
+            self.character.loop(self.idle_animation)
+        return Task.done
+
+    def _stop_character_animation(self):
+        self.taskMgr.remove(self._character_animation_task)
+        self._queued_animation = None
+        if self.idle_animation:
+            self.character.loop(self.idle_animation)
+
+    def _stop_character_gesture(self):
+        """Interrompe uma reação anterior e devolve o esqueleto à animação base."""
+        self._gesture_generation += 1
+        if self._gesture_sequence is not None:
+            try:
+                self._gesture_sequence.pause()
+            except Exception:
+                pass
+            self._gesture_sequence = None
+        for joint_name in tuple(self._gesture_joints):
+            try:
+                self.character.releaseJoint("modelRoot", joint_name)
+            except Exception:
+                pass
+        self._gesture_joints.clear()
+        self._gesture_base_hpr.clear()
+        if getattr(self, "idle_animation", None):
+            try:
+                self.character.loop(self.idle_animation)
+            except Exception:
+                pass
+
+    def _animate_gesture(self, gesture):
+        """Reações corporais curtas e contextuais nas juntas do modelo GLB."""
+        poses = {
+            "welcome": {"upperArm.L": (0, 0, -48), "lowerArm.L": (0, 0, -28), "head": (0, 0, -5)},
+            "happy": {"upperArm.L": (0, 0, -38), "upperArm.R": (0, 0, 38), "head": (0, 0, 4), "chest": (0, -5, 0)},
+            "sad": {"head": (0, 12, 0), "chest": (0, 5, 0), "upperArm.L": (0, 0, 12), "upperArm.R": (0, 0, -12)},
+            "thinking": {"head": (0, 0, 13), "upperArm.R": (0, 0, 48), "lowerArm.R": (0, 0, 35)},
+            "itch": {"upperArm.R": (0, 0, 72), "lowerArm.R": (0, 0, 65), "head": (0, 0, -7)},
+            "head_pain": {"upperArm.L": (0, 0, -58), "lowerArm.L": (0, 0, -45), "upperArm.R": (0, 0, 58), "lowerArm.R": (0, 0, 45), "head": (0, 10, 0)},
+            "belly_pain": {"chest": (0, 13, 0), "upperArm.L": (0, 0, -22), "upperArm.R": (0, 0, 22)},
+            "arm_pain": {"upperArm.L": (0, 0, -62), "lowerArm.L": (0, 0, -35), "head": (0, 0, -5)},
+            "leg_pain": {"upperLeg.L": (0, 0, -12), "lowerLeg.L": (0, 0, 12), "chest": (0, -4, 0)},
+            "dizzy": {"head": (0, 0, 18), "chest": (0, 0, -5)},
+            "sleepy": {"head": (0, 14, 0), "chest": (0, 5, 0), "upperArm.L": (0, 0, -10), "upperArm.R": (0, 0, 10)},
+            "mild": {"head": (0, 0, 5), "chest": (0, -2, 0)},
+            "moderate": {"chest": (0, 7, 0), "upperArm.L": (0, 0, -18), "upperArm.R": (0, 0, 18)},
+            "strong": {"chest": (0, 12, 0), "head": (0, 8, 0), "upperArm.L": (0, 0, -30), "upperArm.R": (0, 0, 30)},
+            "success": {"upperArm.L": (0, 0, -42), "upperArm.R": (0, 0, 42), "head": (0, 0, 3)},
+            # Reações laterais: somente as juntas do lado tocado são controladas.
+            "left_arm": {"shoulder.L": (0, 0, -16), "upperArm.L": (0, 0, -34), "lowerArm.L": (0, 0, -20)},
+            "right_arm": {"shoulder.R": (0, 0, 16), "upperArm.R": (0, 0, 34), "lowerArm.R": (0, 0, 20)},
+            "left_leg": {"upperLeg.L": (0, 0, -12), "lowerLeg.L": (0, 0, 12)},
+            "right_leg": {"upperLeg.R": (0, 0, 12), "lowerLeg.R": (0, 0, -12)},
+        }
+        pose = poses.get(gesture)
+        if not pose:
+            return
+        self._stop_character_gesture()
+        generation = self._gesture_generation
+        try:
+            motions = []
+            for joint_name, target_hpr in pose.items():
+                joint = self.character.controlJoint(None, "modelRoot", joint_name)
+                if joint.isEmpty():
+                    continue
+                self._gesture_joints[joint_name] = joint
+                self._gesture_base_hpr[joint_name] = joint.getHpr()
+                motions.append(LerpHprInterval(joint, 0.28, target_hpr, startHpr=joint.getHpr()))
+            if not motions:
+                fallback = self.wave_animation if gesture in {"welcome", "success"} else (
+                    self.animations.get("jump") if gesture == "happy" else None
+                )
+                if fallback:
+                    self.character.play(fallback)
+                    self.taskMgr.doMethodLater(1.4, self._resume_idle, "resume-idle-after-gesture")
+                return
+            rise = Parallel(*motions)
+            hold = Wait(0.65)
+            reset_motions = [
+                LerpHprInterval(joint, 0.32, self._gesture_base_hpr.get(name, (0, 0, 0)), startHpr=joint.getHpr())
+                for name, joint in self._gesture_joints.items()
+            ]
+            reset = Parallel(*reset_motions) if reset_motions else Wait(0.32)
+            self._gesture_sequence = Sequence(rise, hold, reset, Func(self._finish_character_gesture, generation))
+            self._gesture_sequence.start()
+        except Exception:
+            self._stop_character_gesture()
+
+    def _finish_character_gesture(self, generation):
+        if generation != self._gesture_generation:
+            return
+        for joint_name in tuple(self._gesture_joints):
+            try:
+                self.character.releaseJoint("modelRoot", joint_name)
+            except Exception:
+                pass
+        self._gesture_joints.clear()
+        self._gesture_base_hpr.clear()
+        self._gesture_sequence = None
         if self.idle_animation:
             self.character.loop(self.idle_animation)
 
@@ -220,16 +396,13 @@ class BonecaApp(ShowBase):
             self.audio_available = False
 
     def _greet_character(self):
-        if not self.wave_animation:
-            return
-        self.taskMgr.remove("resume-idle-after-wave")
-        self.character.play(self.wave_animation)
-        self.taskMgr.doMethodLater(2.0, self._resume_idle, "resume-idle-after-wave")
+        """Executa a animação de boas-vindas uma vez na tela inicial."""
+        key = "welcome" if "welcome" in self.animations else "wave"
+        self._play_character_animation(key)
 
-    def _resume_idle(self, task):
-        if self.idle_animation:
-            self.character.loop(self.idle_animation)
-        return Task.done
+    def _stop_welcome_animation(self):
+        # Mantido como alias para os pontos antigos do aplicativo.
+        self._stop_character_animation()
 
     def _setup_body_picker(self):
         self.pick_queue = CollisionHandlerQueue()
@@ -241,26 +414,123 @@ class BonecaApp(ShowBase):
         self.ray_np = self.camera.attachNewNode(ray_node)
         self.picker.addCollider(self.ray_np, self.pick_queue)
 
-        
+        # Um alvo para cada uma das 19 juntas reais do GLB. Os pontos agora
+        # representam as articulações exatas, sem estimar posições entre ossos.
         regions = [
-            ("cabeça", 0.00, 0.0, 1.62, 0.17),
-            ("tronco", 0.00, 0.0, 1.13, 0.27),
-            ("braço direito", -0.34, 0.0, 1.12, 0.17),
-            ("braço esquerdo", 0.34, 0.0, 1.12, 0.17),
-            ("perna direita", -0.13, 0.0, 0.48, 0.16),
-            ("perna esquerda", 0.13, 0.0, 0.48, 0.16),
+            # Nome visual, osso, modo, referência, valor, raio da colisão.
+            ("quadril", "hips", "junta", None, 0.0, 0.09),
+            ("coluna", "spine", "junta", None, 0.0, 0.09),
+            ("peito", "chest", "junta", None, 0.0, 0.10),
+            ("pescoço", "neck", "junta", None, 0.0, 0.08),
+            ("cabeça", "head", "junta", None, 0.0, 0.09),
+            ("ombro esquerdo", "shoulder.L", "junta", None, 0.0, 0.08),
+            ("braço superior esquerdo", "upperArm.L", "junta", None, 0.0, 0.08),
+            ("antebraço esquerdo", "lowerArm.L", "junta", None, 0.0, 0.08),
+            ("mão esquerda", "hand.L", "junta", None, 0.0, 0.08),
+            ("ombro direito", "shoulder.R", "junta", None, 0.0, 0.08),
+            ("braço superior direito", "upperArm.R", "junta", None, 0.0, 0.08),
+            ("antebraço direito", "lowerArm.R", "junta", None, 0.0, 0.08),
+            ("mão direita", "hand.R", "junta", None, 0.0, 0.08),
+            ("coxa esquerda", "upperLeg.L", "junta", None, 0.0, 0.09),
+            ("perna esquerda", "lowerLeg.L", "junta", None, 0.0, 0.08),
+            ("pé esquerdo", "foot.L", "junta", None, 0.0, 0.08),
+            ("coxa direita", "upperLeg.R", "junta", None, 0.0, 0.09),
+            ("perna direita", "lowerLeg.R", "junta", None, 0.0, 0.08),
+            ("pé direito", "foot.R", "junta", None, 0.0, 0.08),
         ]
         self.hit_regions = []
-        for name, x, y, z, radius in regions:
+        self.body_joint_nodes = {}
+        self.body_region_specs = {}
+        for name, joint_name, mode, reference, amount, radius in regions:
+            # O fallback mantém o aplicativo utilizável caso um modelo futuro
+            # venha sem algum osso esperado. No modelo atual, os 12 ossos existem.
+            joint_path = self._exposed_joint(joint_name)
+            if joint_path is None:
+                continue
+
             node = CollisionNode(f"region:{name}")
             node.addSolid(CollisionSphere(0, 0, 0, radius))
             node.setFromCollideMask(BitMask32.allOff())
             node.setIntoCollideMask(BitMask32.bit(1))
+            # O caminho fica no render, pois a posição de um ponto intermediário
+            # precisa ser recalculada quando a junta e o osso vizinho animam.
             path = self.render.attachNewNode(node)
-            path.setPos(x, y, z)
             self.hit_regions.append(path)
+            self.body_joint_nodes[name] = joint_path
+            self.body_region_specs[name] = (joint_path, mode, reference, amount)
+            self._update_body_region_path(name, path)
+
+    def _exposed_joint(self, joint_name):
+        """Devolve o nó exposto do osso, ou None quando ele não existe."""
+        try:
+            path = self.character.exposeJoint(None, "modelRoot", joint_name)
+        except Exception:
+            return None
+        if path is None or path.isEmpty():
+            return None
+        return path
+
+    def _region_offset(self, joint_path, mode, reference, amount):
+        """Posição do alvo dentro do osso, em coordenadas locais do osso."""
+        if mode == "segmento":
+            other = self._exposed_joint(reference)
+            if other is None:
+                return Vec3(0, 0, 0)
+            return joint_path.getRelativePoint(other, Point3(0, 0, 0)) * amount
+        if mode == "direção":
+            other = self._exposed_joint(reference)
+            if other is None:
+                return Vec3(0, 0, 0)
+            direction = joint_path.getPos(self.render) - other.getPos(self.render)
+            if direction.length() > 1e-6:
+                direction.normalize()
+            return joint_path.getRelativeVector(self.render, direction * amount)
+        return joint_path.getRelativeVector(self.render, reference * amount)
+
+    def _update_body_region_path(self, region, path=None):
+        """Atualiza o centro 3D de uma região usando a pose atual do GLB."""
+        spec = self.body_region_specs.get(region)
+        if spec is None:
+            return
+        joint_path, mode, reference, amount = spec
+        if path is None:
+            path = next((item for item in self.hit_regions
+                         if item.node().getName() == f"region:{region}"), None)
+        if path is None:
+            return
+
+        if mode == "junta":
+            world_point = joint_path.getPos(self.render)
+        elif mode == "segmento":
+            other = self._exposed_joint(reference)
+            if other is None:
+                world_point = joint_path.getPos(self.render)
+            else:
+                start = joint_path.getPos(self.render)
+                end = other.getPos(self.render)
+                world_point = start + (end - start) * amount
+        elif mode == "direção":
+            other = self._exposed_joint(reference)
+            if other is None:
+                world_point = joint_path.getPos(self.render)
+            else:
+                start = joint_path.getPos(self.render)
+                direction = start - other.getPos(self.render)
+                if direction.length() > 1e-6:
+                    direction.normalize()
+                world_point = start + direction * amount
+        else:
+            # Converte o deslocamento local da junta para coordenadas do render.
+            world_point = self.render.getRelativePoint(joint_path, reference * amount)
+
+        path.setPos(self.render, world_point)
 
     def clear_widgets(self):
+        # Os marcadores corporais são atualizados a cada quadro para acompanhar
+        # os ossos durante as animações. Ao trocar de tela, encerramos essa tarefa.
+        self.taskMgr.remove("update-body-hotspots")
+        if getattr(self, "_gesture_sequence", None) is not None:
+            self._stop_character_gesture()
         for interval in self._active_intervals.values():
             interval.pause()
         self._active_intervals.clear()
@@ -420,8 +690,22 @@ class BonecaApp(ShowBase):
         camera_point = self.camera.getRelativePoint(self.render, Point3(0, 0, 1.56))
         point = Point2()
         if self.camLens.project(camera_point, point):
-            return point.x * self.getAspectRatio() + 0.22, point.y + 0.18
+            x, y = self._screen_point(point)
+            return x + 0.22, y + 0.18
         return 0.22, 0.70
+
+    def _screen_point(self, point):
+        """Converte um ponto normalizado da câmera para o espaço do aspect2d.
+
+        O aspect2d usa uma unidade igual à metade do menor lado da janela: em
+        retrato, x vai de -1 a 1 e y de -1/aspect a 1/aspect; em paisagem, x
+        vai de -aspect a aspect e y de -1 a 1. Ignorar isso desloca os alvos
+        na direção do centro da tela.
+        """
+        aspect = self.getAspectRatio() or 1.0
+        if aspect <= 1.0:
+            return point.x, point.y / aspect
+        return point.x * aspect, point.y
 
     def _show_reaction(self, icon, play_sound=True):
         if self.reaction_badge is not None:
@@ -533,28 +817,73 @@ class BonecaApp(ShowBase):
         self.widgets.append(label)
         return label
 
+    def _body_region_screen_position(self, path):
+        """Retorna a posição 2D do centro exato da região de colisão."""
+        camera_point = self.camera.getRelativePoint(
+            self.render, path.getPos(self.render)
+        )
+        point = Point2()
+        if not self.camLens.project(camera_point, point):
+            return None
+        return self._screen_point(point)
+
     def _create_body_hotspots(self, selected_only=False):
+        """Cria um único marcador por região, no centro da colisão."""
+        self.taskMgr.remove("update-body-hotspots")
         self.body_hotspots = {}
+        self.body_region_paths = {}
+
         for path in self.hit_regions:
             region = path.node().getName().split(":", 1)[1]
             selected = region in self.selected_regions
             if selected_only and not selected:
                 continue
-            camera_point = self.camera.getRelativePoint(self.render, path.getPos(self.render))
-            point = Point2()
-            if not self.camLens.project(camera_point, point):
+
+            screen_position = self._body_region_screen_position(path)
+            if screen_position is None:
                 continue
+
             icon = "touch_selected" if selected else "touch_target"
             hotspot = DirectLabel(
                 parent=self.aspect2d,
                 image=str(UI_ASSETS / f"{icon}.png"),
-                image_scale=0.08,
+                image_scale=0.05,
                 frameColor=(1, 1, 1, 0),
-                pos=(point.x * self.getAspectRatio(), 0, point.y),
+                pos=(screen_position[0], 0, screen_position[1]),
             )
             self._enable_image_alpha(hotspot)
             self.widgets.append(hotspot)
             self.body_hotspots[region] = hotspot
+            self.body_region_paths[region] = path
+
+        # Mantém os marcadores sobre os mesmos pontos de colisão mesmo quando
+        # o personagem movimenta cabeça, braços, tronco ou pernas.
+        if self.body_hotspots:
+            self.taskMgr.add(
+                self._update_body_hotspots_task, "update-body-hotspots"
+            )
+
+    def _update_body_hotspots_task(self, task):
+        if self.current_screen not in ("body", "review"):
+            return Task.done
+
+        # Recalcula primeiro as regiões 3D; assim o marcador e a colisão usam
+        # o mesmo ponto mesmo quando dois ossos giram de forma independente.
+        for region, path in self.body_region_paths.items():
+            self._update_body_region_path(region, path)
+
+        for region, path in self.body_region_paths.items():
+            hotspot = self.body_hotspots.get(region)
+            if hotspot is None or hotspot.isEmpty():
+                continue
+            screen_position = self._body_region_screen_position(path)
+            if screen_position is None:
+                hotspot.hide()
+                continue
+            hotspot.show()
+            hotspot.setPos(screen_position[0], 0, screen_position[1])
+
+        return Task.cont
 
     def _show_hint(self):
         self._clear_hint()
@@ -571,7 +900,6 @@ class BonecaApp(ShowBase):
     def _new_session(self):
         self._clear_session_data()
         self.show_screen("mood")
-        self._greet_character()
 
     def _clear_session_data(self):
         self.selected_mood = None
@@ -591,6 +919,8 @@ class BonecaApp(ShowBase):
         self.clear_widgets()
         self.body_hotspots = {}
         self.current_screen = name
+        if name != "home":
+            self._stop_character_animation()
         self.option_actions = []
         self.mood_buttons = {}
         self.discomfort_buttons = {}
@@ -696,6 +1026,7 @@ class BonecaApp(ShowBase):
             self._nav_button("REVISAR", "nav_next", 0.40, -0.91, lambda: self.show_screen("review"), TEAL)
             self.region_label = None
             self._create_body_hotspots()
+            self._play_character_animation("corpo_demonstracao")
 
         elif name == "review":
             self._step(5, "REVISÃO")
@@ -755,12 +1086,19 @@ class BonecaApp(ShowBase):
                 lambda: self.show_screen(self.calm_return_screen), PURPLE
             )
 
+        if name == "end":
+            # Primeiro acolhe; em seguida se despede, sem sobrepor os clipes.
+            self._play_character_animation("acolhimento", next_key="despedida")
+
         child_screens = {"home", "mood", "discomfort", "intensity", "body", "review", "end", "help", "calm"}
         if name in child_screens:
             self._add_sound_toggle()
         if name in {"home", "mood", "discomfort", "intensity", "body", "review", "end"}:
             self._add_calm_button()
             self._add_help_button()
+
+        if name == "home":
+            self._greet_character()
 
     def _run_option(self, index):
         if index < len(self.option_actions):
@@ -783,6 +1121,8 @@ class BonecaApp(ShowBase):
         if self.current_screen != "mood":
             return
         self.selected_mood = choice
+        mood_animation = {"FELIZ": "feliz", "BEM": "bem", "PREOCUPADO": "preocupado", "TRISTE": "triste"}[choice]
+        self._play_character_animation(mood_animation, loop=True)
         self._clear_hint()
         self._refresh_mood_buttons()
         icons = {"FELIZ": "mood_happy", "BEM": "mood_ok", "PREOCUPADO": "mood_worried", "TRISTE": "mood_sad"}
@@ -841,11 +1181,19 @@ class BonecaApp(ShowBase):
             "Tontura": "sym_dizzy", "Cansaço ou sono": "sym_tired", "Outro desconforto": "sym_other",
         }
         if name in self.selected_discomforts:
+            # A primeira seleção dispara um gesto; as próximas não repetem a reação.
+            if len(self.selected_discomforts) == 1:
+                self._play_character_animation(
+                    "desconforto_primeiro", next_key="desconforto_atento", next_loop=True
+                )
             self._show_reaction(icons[name])
         elif self.selected_discomforts:
             self._show_reaction(icons[sorted(self.selected_discomforts)[-1]], play_sound=False)
+            # Se a primeira opção foi retirada, mantém a postura atenta.
+            self._play_character_animation("desconforto_atento", loop=True)
         else:
             self._clear_reaction()
+            self._stop_character_animation()
 
     def _set_discomfort_status(self, status):
         if self.current_screen != "discomfort":
@@ -855,6 +1203,7 @@ class BonecaApp(ShowBase):
         self.discomfort_status = status
         self.selected_intensity = None
         self._refresh_discomfort_options()
+        self._stop_character_animation()
         self._show_reaction("status_none" if status == "Não sinto desconforto" else "status_skip")
 
     def _continue_discomfort(self):
@@ -871,6 +1220,8 @@ class BonecaApp(ShowBase):
         if self.current_screen != "intensity":
             return
         self.selected_intensity = level
+        intensity_animation = {"Leve": "intensidade_leve", "Moderada": "intensidade_moderada", "Forte": "intensidade_forte"}[level]
+        self._play_character_animation(intensity_animation, loop=True)
         self._clear_hint()
         self._refresh_intensity_buttons()
         icons = {"Leve": "intensity_low", "Moderada": "intensity_medium", "Forte": "intensity_high"}
@@ -916,26 +1267,37 @@ class BonecaApp(ShowBase):
         self.body_hotspots = {}
         self._create_body_hotspots()
 
-    def _pick_region(self, mouse_x, mouse_y):
-        ray = self.ray_np.node().modifySolid(0)
-        ray.setFromLens(self.camNode, mouse_x, mouse_y)
-        self.pick_queue.clearEntries()
-        self.picker.traverse(self.render)
-        self.pick_queue.sortEntries()
-        for index in range(self.pick_queue.getNumEntries()):
-            node = self.pick_queue.getEntry(index).getIntoNodePath().node()
-            if node.getName().startswith("region:"):
-                return node.getName().split(":", 1)[1]
-        return None
+    def _pick_region(self, touch_x, touch_y):
+        """Seleciona pela mesma posição 2D usada pelo marcador visível."""
+        best_region = None
+        best_distance = float("inf")
+
+        # A área clicável é maior que a bolinha, mas seu centro é idêntico
+        # ao centro do marcador e acompanha o mesmo osso do personagem.
+        radius_x = 0.12
+        radius_y = 0.11
+        for region, path in self.body_region_paths.items():
+            screen_position = self._body_region_screen_position(path)
+            if screen_position is None:
+                continue
+            center_x, center_y = screen_position
+            dx = (touch_x - center_x) / radius_x
+            dy = (touch_y - center_y) / radius_y
+            distance = dx * dx + dy * dy
+            if distance <= 1.0 and distance < best_distance:
+                best_distance = distance
+                best_region = region
+
+        return best_region
 
     def _on_body_touch(self):
         if self.current_screen != "body" or not self.mouseWatcherNode.hasMouse():
             return
-        mouse = self.mouseWatcherNode.getMouse()
-        # Ignora os controles e os rótulos; as seis zonas corporais ficam dentro desta área.
-        if mouse.y < -0.86 or mouse.y > 0.82:
+        touch_x, touch_y = self._screen_point(self.mouseWatcherNode.getMouse())
+        # Ignora os controles e os rótulos; os pontos corporais ficam dentro desta área.
+        if touch_y < -0.86 or touch_y > 0.82:
             return
-        region = self._pick_region(mouse.x, mouse.y)
+        region = self._pick_region(touch_x, touch_y)
         if region:
             self._toggle_region(region)
 
@@ -946,6 +1308,25 @@ class BonecaApp(ShowBase):
             self.selected_regions.remove(region)
         else:
             self.selected_regions.add(region)
+        if region in self.selected_regions:
+            region_animation = {
+                "cabeça": "apontar_cabeca", "pescoço": "apontar_cabeca",
+                "peito": "apontar_tronco", "coluna": "apontar_tronco",
+                "quadril": "apontar_tronco",
+                "ombro esquerdo": "left_arm", "braço superior esquerdo": "left_arm",
+                "antebraço esquerdo": "left_arm", "mão esquerda": "left_arm",
+                "ombro direito": "right_arm", "braço superior direito": "right_arm",
+                "antebraço direito": "right_arm", "mão direita": "right_arm",
+                "coxa esquerda": "left_leg", "perna esquerda": "left_leg",
+                "pé esquerdo": "left_leg",
+                "coxa direita": "right_leg", "perna direita": "right_leg",
+                "pé direito": "right_leg",
+            }
+            animation = region_animation.get(region, "corpo_demonstracao")
+            if animation in {"left_arm", "right_arm", "left_leg", "right_leg"}:
+                self._animate_gesture(animation)
+            else:
+                self._play_character_animation(animation)
         if self.current_screen == "body":
             self._refresh_body_hotspots()
             selected_hotspot = self.body_hotspots.get(region)
