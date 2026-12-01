@@ -45,6 +45,14 @@ python main.py
 
 ## Preparar build Android
 
+O desenvolvimento Android fica isolado na branch `android`. Não execute arquivos
+de empacotamento nem dependências Android na branch `main`; use os comandos
+abaixo após trocar para a branch correspondente.
+
+```bash
+git switch android
+```
+
 O `setup.py` configura `bdist_apps` do Panda3D para Android arm64. A build requer Python 3.13, uma build host recente do Panda3D 1.11, uma wheel Panda3D compatível com Android arm64, além de Java e Android SDK/NDK. Coloque a wheel `cp313` em `android-wheels/` e consulte as [instruções atuais do Panda3D para Android](https://discourse.panda3d.org/t/deployment-for-android/28226) para obter versões compatíveis.
 
 ```bash
