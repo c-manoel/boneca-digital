@@ -43,20 +43,16 @@ python main.py
 
 `Esc` fecha o protótipo. O teclado também pode ser usado: `1–4` escolhem sentimentos, `1–6` alternam desconfortos, `7` seleciona “Não sinto desconforto”, `8` seleciona “Prefiro não responder”, `1–3` escolhem intensidade e `Enter` avança quando há resposta válida. A seleção corporal é feita tocando/clicando na boneca.
 
-## Preparar build Android
+## Android
 
-O `setup.py` configura `bdist_apps` do Panda3D para Android arm64. A build requer Python 3.13, uma build host recente do Panda3D 1.11, uma wheel Panda3D compatível com Android arm64, além de Java e Android SDK/NDK. Coloque a wheel `cp313` em `android-wheels/` e consulte as [instruções atuais do Panda3D para Android](https://discourse.panda3d.org/t/deployment-for-android/28226) para obter versões compatíveis.
+O desenvolvimento Android é isolado na branch `android`:
 
 ```bash
-python3.13 -m venv .venv-android
-source .venv-android/bin/activate
-python -m pip install --upgrade pip setuptools wheel
-pip install --pre --extra-index-url https://archive.panda3d.org/ panda3d setuptools wheel
-pip install "panda3d-gltf>=1.2.1,<2"
-python setup.py bdist_apps --requirements-path requirements-android.txt
+git switch android
 ```
 
-A configuração do projeto não equivale a um APK/AAB validado. A geração e o teste em aparelho dependem de wheels, SDK/NDK e ferramentas Android compatíveis. O identificador atual é `br.edu.bonecadigital`; altere-o antes de publicar se o grupo tiver outro identificador.
+Nessa branch estão o empacotamento Android, as dependências específicas e o
+procedimento de build. Não altere o projeto desktop na branch Android.
 
 ## Limitações e próximos testes
 
