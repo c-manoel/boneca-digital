@@ -1,5 +1,6 @@
 """Protótipo local da Boneca Digital, construído inteiramente com Panda3D."""
 from pathlib import Path
+import sys
 
 from direct.actor.Actor import Actor
 from direct.gui.DirectGui import DirectButton, DirectFrame, DirectLabel
@@ -39,13 +40,9 @@ except (IndexError, OSError, RuntimeError):
     ROOT = Path(".")
     ANDROID_RUNTIME = True
 
+ANDROID_RUNTIME = ANDROID_RUNTIME or sys.platform == "android" or hasattr(sys, "getandroidapilevel")
+
 ASSET_DIR = ROOT / "assets"
-MODEL_FILENAME = (
-    "grab3d-lowpoly-character-welcome.glb.bam"
-    if ANDROID_RUNTIME
-    else "grab3d-lowpoly-character-welcome.glb"
-)
-MODEL_PATH = ASSET_DIR / "boneca_3d" / MODEL_FILENAME
 UI_ASSETS = ASSET_DIR / "ui"
 SOUND_PATH = ASSET_DIR / "audio" / "soft_chime.wav"
 SCENE_ART = ASSET_DIR / "fundo_e_sombra_boneca"
@@ -57,6 +54,28 @@ def _asset_exists(path):
     """Testa um asset tanto no filesystem desktop quanto no VFS Android."""
     path = str(path)
     return Path(path).is_file() or VirtualFileSystem.getGlobalPtr().exists(Filename(path))
+
+
+def _find_asset(relative_path):
+    """Resolve um asset no filesystem local ou no VFS do Android."""
+    relative_path = str(relative_path).lstrip("/")
+    candidates = [
+        str(ASSET_DIR / relative_path),
+        relative_path,
+    ]
+    if ANDROID_RUNTIME:
+        candidates.extend((
+            f"assets/{relative_path}",
+            f"assets/assets/{relative_path}",
+            f"./{relative_path}",
+            f"./assets/{relative_path}",
+        ))
+
+    vfs = VirtualFileSystem.getGlobalPtr()
+    for candidate in dict.fromkeys(candidates):
+        if Path(candidate).is_file() or vfs.exists(Filename(candidate)):
+            return Path(candidate)
+    return None
 
 # Cores escuras o bastante para texto branco; a seleção também usa um X,
 # para que a cor nunca seja a única maneira de perceber o estado.
@@ -113,12 +132,18 @@ class BonecaApp(ShowBase):
         self.selected_intensity = None
         self.selected_regions = set()
 
-        if not _asset_exists(MODEL_PATH):
-            raise FileNotFoundError(f"Modelo 3D não encontrado: {MODEL_PATH}")
+        model_relative = (
+            "boneca_3d/grab3d-lowpoly-character-welcome.glb.bam"
+            if ANDROID_RUNTIME
+            else "boneca_3d/grab3d-lowpoly-character-welcome.glb"
+        )
+        model_path = _find_asset(model_relative)
+        if model_path is None:
+            raise FileNotFoundError(f"Modelo 3D não encontrado: {model_relative}")
         # Registra o importador GLB fornecido por panda3d-gltf.
         import gltf  # noqa: F401
 
-        self.character = Actor(str(MODEL_PATH))
+        self.character = Actor(str(model_path))
         self.character.reparentTo(self.render)
         self._fit_character()
         self._add_lighting()
