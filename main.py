@@ -1,4 +1,4 @@
-"""Entrada da Boneca Digital para Linux e Windows."""
+"""Entrada da Boneca Digital. Execute com: python main.py"""
 from core.app import BonecaApp
 
 
