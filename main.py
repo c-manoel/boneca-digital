@@ -1,5 +1,5 @@
-"""Entrada da Boneca Digital. Execute com: python main.py"""
-from core.app import BonecaApp
+"""Entrada exclusiva da Boneca Digital para Android."""
+from android.app import BonecaApp
 
 
 if __name__ == "__main__":

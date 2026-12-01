@@ -17,9 +17,9 @@ O layout ajusta escala e posição dos cartões e da navegação à proporção 
 - Na tela do corpo, cápsulas e esferas acompanham os ossos do GLB; os alvos visuais seguem a pose da boneca, e E/D identificam os lados anatômicos. As seis regiões atuais permanecem sem subdividir o tronco; um novo toque desmarca a região selecionada.
 - A revisão separa sentimento, desconfortos e intensidade, aumenta os pictogramas e mostra vistos. Cada cartão abre sua tela para alterar aquela resposta; `CORRIGIR` permite rever as regiões corporais, e `CONFIRMAR` encerra a revisão.
 - A ajuda mostra uma criança chamando um adulto, com uma legenda curta como apoio.
-- A boneca acena ao iniciar, ao mudar a emoção escolhida e ao confirmar a revisão, retornando depois à animação idle. A seleção e a desmarcação recebem retorno visual; o pictograma de reação aparece ao lado da cabeça. Os movimentos de escala são breves, discretos e sem piscar.
+- Cada sentimento e intensidade toca seu clipe específico uma vez e retorna à animação idle. Cada desconforto toca seu próprio clipe e depois mantém a postura atenta; “Não sinto desconforto” também tem um clipe próprio. Ao confirmar, a boneca acolhe e se despede antes de voltar ao idle.
 - O GLB não contém rig de expressões ou blend shapes. Não há animação facial: a emoção escolhida é comunicada pelo pictograma e pela reação corporal disponível, sem deformar a malha do rosto.
-- Ao marcar uma região na tela do corpo, a boneca toca um clipe de "apontar" do próprio GLB (cabeça, tronco, braço esquerdo/direito, perna esquerda/direita), definidos em `REGION_ANIMATIONS` (`core/app.py`). Os clipes de um lado só (`apontar_braco_esq/dir`, `apontar_perna_esq/dir`) são gerados a partir de `apontar_bracos` e `apontar_pernas` por `python3 tools/gerar_clipes_laterais.py` (só precisa de numpy; já aplicado ao GLB do repositório, e seguro de rodar de novo). Se o GLB não tiver esses clipes, o app usa os clipes gerais. Os ossos não são mais girados por código: o rig tem rotação de repouso não nula (braços a ±45°, pernas a 180°), o que deformava braços e pernas.
+- Ao marcar uma região na tela do corpo, a boneca toca o clipe de apontar correspondente do GLB: cabeça, tronco, braço ou perna de cada lado. Os clipes laterais (`apontar_braco_esq/dir`, `apontar_perna_esq/dir`) são derivados de `apontar_bracos` e `apontar_pernas` por `tools/gerar_clipes_laterais.py`; se um clipe lateral não estiver disponível, o app usa o geral. A seleção usa os clipes do modelo em vez de girar os ossos por código, evitando deformações do rig.
 - O ícone de bolha abre uma pausa opcional: a bolha fica parada ao entrar, e cada toque inicia um ciclo lento de crescer/encolher. Não há pontuação; a criança pode voltar a qualquer momento.
 - O som é opcional e começa desligado. Quando ativado, usa apenas um toque curto e baixo ao selecionar, desmarcar ou confirmar; a pausa é silenciosa.
 - As escolhas recebem pistas além da cor — pictogramas, vistos e/ou X — e cartões com áreas amplas de toque. As setas principais se adaptam à altura da janela; nas prévias 720×1280 e 1280×720, a altura estimada de seus alvos é de cerca de 62–65 px (pixels não equivalem necessariamente a dp físicos). A ergonomia ainda precisa ser avaliada em tablets com crianças e profissionais.
@@ -45,15 +45,15 @@ python main.py
 
 ## Preparar build Android
 
-O desenvolvimento Android fica isolado na branch `android`. Não execute arquivos
-de empacotamento nem dependências Android na branch `main`; use os comandos
-abaixo após trocar para a branch correspondente.
+O `setup.py` configura `bdist_apps` do Panda3D para Android arm64. A build requer Python 3.13, uma build host recente do Panda3D 1.11, uma wheel Panda3D compatível com Android arm64, além de Java e Android SDK/NDK. Coloque a wheel `cp313` em `android-wheels/` e consulte as [instruções atuais do Panda3D para Android](https://discourse.panda3d.org/t/deployment-for-android/28226) para obter versões compatíveis.
+
+O modelo Android é empacotado como BAM nativo, para evitar converter o GLB durante a inicialização no celular. Se o GLB mudar, regenere o arquivo antes do build:
 
 ```bash
-git switch android
+gltf2bam --animations embed \
+  assets/boneca_3d/grab3d-lowpoly-character-welcome.glb \
+  assets/boneca_3d/grab3d-lowpoly-character-welcome.bam
 ```
-
-O `setup.py` configura `bdist_apps` do Panda3D para Android arm64. A build requer Python 3.13, uma build host recente do Panda3D 1.11, uma wheel Panda3D compatível com Android arm64, além de Java e Android SDK/NDK. Coloque a wheel `cp313` em `android-wheels/` e consulte as [instruções atuais do Panda3D para Android](https://discourse.panda3d.org/t/deployment-for-android/28226) para obter versões compatíveis.
 
 ```bash
 python3.13 -m venv .venv-android

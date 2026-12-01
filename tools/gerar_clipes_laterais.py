@@ -1,29 +1,5 @@
 #!/usr/bin/env python3
-"""Acrescenta ao GLB da boneca clipes de "apontar" separados por lado.
 
-Por que existe
---------------
-O GLB traz `apontar_bracos` e `apontar_pernas`, mas os dois mexem nos dois
-lados. O app precisa que tocar o braço/perna ESQUERDO anime só o esquerdo, e o
-direito só o direito (como a seção "Corpo" do README descreve).
-
-Em vez de girar ossos por código (o que quebrava, porque os ossos deste rig têm
-rotação de repouso diferente de zero: braços a +-45 graus e pernas a 180 graus),
-este script apenas RECORTA os clipes que o animador já fez:
-
-* `apontar_braco_esq` / `apontar_braco_dir`: `apontar_bracos` tem duas fases em
-  sequência (1: braço esquerdo sobe e o direito aponta; 2: o inverso), com a
-  pose neutra entre elas. Cada clipe novo é uma das fases.
-* `apontar_perna_esq` / `apontar_perna_dir`: `apontar_pernas` é um AGACHAMENTO
-  (o quadril desce 6 cm e os dois joelhos dobram, com os pés plantados). Se só
-  uma perna se mexesse com o quadril descendo, a outra afundaria no chão. Por
-  isso, nos clipes novos o quadril e a perna do outro lado ficam parados e só a
-  perna tocada dobra o joelho para a frente (o pé sobe ~6 cm). O tronco e o
-  braço que aponta continuam como o animador fez.
-
-Uso (na pasta boneca_digital):   python3 tools/gerar_clipes_laterais.py
-Só precisa de numpy. É seguro rodar de novo: se os clipes já existem, não faz nada.
-"""
 import json
 import struct
 import sys
